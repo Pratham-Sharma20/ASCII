@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; background: __BG__; color: __INK__;
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; max-width: 100%; height: auto; cursor: crosshair; touch-action: none; }
+  #readout { display: flex; align-items: center; gap: 14px; min-height: 40px; padding: 8px 2px 0;
+    border-top: 1px solid __RULE__; margin-top: 8px; color: __MUTED__;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #swatch { width: 20px; height: 20px; border-radius: 3px; border: 1px solid __RULE__; flex: none; opacity: 0; }
+  #glyph { color: __INK__; font-size: 18px; min-width: 1ch; }
+  #clear { margin-left: auto; display: none; font: inherit; color: __INK__; background: none;
+    border: 1px solid __RULE__; border-radius: 3px; padding: 3px 10px; cursor: pointer; }
+  #clear:focus-visible { outline: 2px solid __INK__; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<canvas id="art"></canvas>
+<div id="readout">
+  <span id="swatch"></span>
+  <span id="glyph"></span>
+  <span id="info">Hover a character to reveal its original color.</span>
+  <button id="clear" type="button">Clear</button>
+</div>
+<script>
+(() => {
+  const D = /*__PAYLOAD__*/null;
+  const { cols, rows, lines, aspect, bg, ink, keep, shaded, theme } = D;
+  const hoverRadius = D.hoverRadius ?? 50;
+  const FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+
+  const canvas = document.getElementById("art");
+  const ctx = canvas.getContext("2d");
+  const swatch = document.getElementById("swatch");
+  const glyph = document.getElementById("glyph");
+  const info = document.getElementById("info");
+  const clearBtn = document.getElementById("clear");
+
+  function decodeBytes(b64) {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  // Packed RGBA, row-major: the color of character (r, c) starts at (r * cols + c) * 4.
+  const rgba = decodeBytes(D.rgba);
+  const tones = D.tones ? decodeBytes(D.tones) : null;
+
+  // Backing store sized for the screen's pixel density so glyphs stay sharp.
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(D.width * dpr);
+  const cellW = canvas.width / cols;
+  const cellH = cellW / aspect;
+  canvas.height = Math.ceil(cellH * rows);
+  canvas.style.width = D.width + "px";
+
+  // Pick a bold font size whose advance width fills a cell, up to cellH * 1.05.
+  ctx.font = "bold 100px " + FONT;
+  const advance = ctx.measureText("M").width / 100;
+  ctx.font = "bold " + Math.min(cellW / advance, cellH * 1.05) + "px " + FONT;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  function colorAt(i) {
+    const o = i * 4, a = rgba[o + 3];
+    const rgb = rgba[o] + "," + rgba[o + 1] + "," + rgba[o + 2];
+    return a === 255 ? "rgb(" + rgb + ")" : "rgba(" + rgb + "," + (a / 255).toFixed(3) + ")";
+  }
+
+  function inkAt(i) {
+    if (!shaded || !tones) return ink;
+    const t = tones[i] / 255;
+    if (theme === "light") {
+      const v = Math.round(150 - t * 135);
+      return "rgb(" + v + "," + v + "," + v + ")";
+    }
+    const v = Math.round(95 + t * 150);
+    return "rgb(" + v + "," + v + "," + v + ")";
+  }
+
+  // The full monochrome render happens once.
+  function drawAll() {
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    let lastStyle = "";
+    for (let r = 0; r < rows; r++) {
+      const line = lines[r], y = (r + 0.5) * cellH, base = r * cols;
+      for (let c = 0; c < cols; c++) {
+        const ch = line[c];
+        if (ch === " ") continue;
+        const style = inkAt(base + c);
+        if (style !== lastStyle) { ctx.fillStyle = style; lastStyle = style; }
+        ctx.fillText(ch, (c + 0.5) * cellW, y);
+      }
+    }
+  }
+
+  // Hover only repaints one clipped cell, never the whole artwork.
+  function paint(r, c, color) {
+    const x0 = Math.floor(c * cellW), x1 = Math.ceil((c + 1) * cellW);
+    const y0 = Math.floor(r * cellH), y1 = Math.ceil((r + 1) * cellH);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0, y0, x1 - x0, y1 - y0);
+    ctx.clip();
+    ctx.fillStyle = bg;
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    const ch = lines[r][c];
+    if (ch !== " ") {
+      ctx.fillStyle = color;
+      ctx.fillText(ch, (c + 0.5) * cellW, (r + 0.5) * cellH);
+    }
+    ctx.restore();
+  }
+
+  const hex = (n) => n.toString(16).padStart(2, "0");
+
+  function showReadout(r, c) {
+    const o = (r * cols + c) * 4;
+    const R = rgba[o], G = rgba[o + 1], B = rgba[o + 2], A = rgba[o + 3];
+    const x0 = D.xe[c], x1 = D.xe[c + 1], y0 = D.ye[r], y1 = D.ye[r + 1];
+    swatch.style.opacity = 1;
+    swatch.style.background = colorAt(r * cols + c);
+    glyph.textContent = lines[r][c] === " " ? "␣" : lines[r][c];
+    info.textContent = "rgb(" + R + ", " + G + ", " + B + ")  #" + hex(R) + hex(G) + hex(B) +
+      (A < 255 ? "  alpha " + A : "") +
+      "   row " + r + " col " + c + "   source x " + x0 + "–" + (x1 - 1) + ", y " + y0 + "–" + (y1 - 1);
+  }
+
+  function resetReadout() {
+    swatch.style.opacity = 0;
+    glyph.textContent = "";
+    info.textContent = "Hover a character to reveal its original color.";
+  }
+
+  let hr = -1, hc = -1;
+  let active = new Set();
+
+  function release() {
+    if (!keep) {
+      for (const idx of active) {
+        paint((idx / cols) | 0, idx % cols, inkAt(idx));
+      }
+    }
+    active.clear();
+    hr = hc = -1;
+    resetReadout();
+  }
+
+  function onMove(e) {
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const cssCellW = rect.width / cols;
+    const cssCellH = rect.height / rows;
+    const c = Math.floor(px / cssCellW);
+    const r = Math.floor(py / cssCellH);
+    if (r < 0 || c < 0 || r >= rows || c >= cols) return release();
+
+    const next = new Set();
+    if (hoverRadius <= 0) {
+      next.add(r * cols + c);
+    } else {
+      const R2 = hoverRadius * hoverRadius;
+      const cMin = Math.max(0, Math.floor((px - hoverRadius) / cssCellW));
+      const cMax = Math.min(cols - 1, Math.floor((px + hoverRadius) / cssCellW));
+      const rMin = Math.max(0, Math.floor((py - hoverRadius) / cssCellH));
+      const rMax = Math.min(rows - 1, Math.floor((py + hoverRadius) / cssCellH));
+      for (let rr = rMin; rr <= rMax; rr++) {
+        const dy = (rr + 0.5) * cssCellH - py;
+        const dy2 = dy * dy;
+        const base = rr * cols;
+        for (let cc = cMin; cc <= cMax; cc++) {
+          const dx = (cc + 0.5) * cssCellW - px;
+          if (dx * dx + dy2 <= R2) next.add(base + cc);
+        }
+      }
+    }
+
+    if (!keep) {
+      for (const idx of active) {
+        if (!next.has(idx)) paint((idx / cols) | 0, idx % cols, inkAt(idx));
+      }
+    }
+    for (const idx of next) {
+      if (!active.has(idx)) paint((idx / cols) | 0, idx % cols, colorAt(idx));
+    }
+    active = next;
+
+    if (r !== hr || c !== hc) {
+      hr = r;
+      hc = c;
+      showReadout(r, c);
+    }
+  }
+
+  canvas.addEventListener("pointermove", onMove);
+  canvas.addEventListener("pointerdown", onMove);
+  canvas.addEventListener("pointerleave", release);
+  canvas.addEventListener("pointercancel", release);
+
+  if (keep) {
+    clearBtn.style.display = "block";
+    clearBtn.addEventListener("click", () => { drawAll(); active.clear(); hr = hc = -1; resetReadout(); });
+  }
+
+  drawAll();
+})();
+</script>
+</body>
+</html>
